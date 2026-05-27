@@ -953,7 +953,121 @@ def evaluate_tokens(tokens: list, stock_data: StockData) -> Optional[np.ndarray]
 
 
 # ============================================================
-# 7. 测试
+# 7. 因子衰减分析
+# ============================================================
+def calc_factor_decay(
+    alpha_values: np.ndarray,
+    close_prices: np.ndarray,
+    horizons: list[int] = [1, 5, 10, 20, 40],
+) -> dict:
+    """
+    计算因子在不同预测期的 IC 衰减。
+
+    参数:
+        alpha_values:  (n_days, n_stocks) 因子值矩阵
+        close_prices:  (n_days, n_stocks) 收盘价矩阵
+        horizons:      预测期列表（天数），默认 [1, 5, 10, 20, 40]
+
+    返回:
+        {
+            "horizons":  list[int],
+            "mean_ic":   list[float],          # 各期平均 IC
+            "daily_ic":  {h: ndarray(n_days)}  # 各期日度 IC 序列
+        }
+    """
+    n_days = close_prices.shape[0]
+    mean_ic_list = []
+    daily_ic_dict = {}
+
+    for h in horizons:
+        target_h = np.full_like(close_prices, np.nan, dtype=np.float64)
+        if n_days > h:
+            target_h[:-h] = close_prices[h:] / close_prices[:-h] - 1
+        daily_ic = calc_daily_ic(alpha_values, target_h)
+        mean_ic_list.append(float(np.nanmean(daily_ic)))
+        daily_ic_dict[h] = daily_ic
+
+    return {
+        "horizons": list(horizons),
+        "mean_ic": mean_ic_list,
+        "daily_ic": daily_ic_dict,
+    }
+
+
+def calc_pool_decay(
+    alpha_values_list: list[np.ndarray],
+    weights: np.ndarray,
+    close_prices: np.ndarray,
+    horizons: list[int] = [1, 5, 10, 20, 40],
+) -> dict:
+    """
+    计算 alpha 池加权组合因子的 IC 衰减。
+
+    参数:
+        alpha_values_list: 各 alpha 因子值列表，每个元素为 (n_days, n_stocks)
+        weights:           各 alpha 对应权重，shape=(n_alphas,)
+        close_prices:      (n_days, n_stocks) 收盘价矩阵
+        horizons:          预测期列表（天数）
+
+    返回:
+        在 calc_factor_decay 返回结果基础上额外包含 "n_alphas"
+    """
+    combo_alpha = np.zeros_like(alpha_values_list[0], dtype=np.float64)
+    for val, w in zip(alpha_values_list, weights):
+        combo_alpha += w * val
+
+    result = calc_factor_decay(combo_alpha, close_prices, horizons)
+    result["n_alphas"] = len(alpha_values_list)
+    return result
+
+
+def plot_decay_curve(
+    decay_result: dict,
+    title: str = "Factor IC Decay",
+    save_path: str = None,
+) -> None:
+    """
+    绘制因子 IC 衰减折线图。
+
+    参数:
+        decay_result: calc_factor_decay 或 calc_pool_decay 的返回值
+        title:        图表标题
+        save_path:    保存路径；为 None 时调用 plt.show()
+    """
+    import matplotlib.pyplot as plt
+
+    horizons = decay_result["horizons"]
+    mean_ic = decay_result["mean_ic"]
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(horizons, mean_ic, marker="o", linewidth=1.5, color="steelblue")
+    ax.axhline(0, color="gray", linestyle="--", linewidth=0.8)
+
+    for x, y in zip(horizons, mean_ic):
+        ax.annotate(
+            f"{y:.4f}",
+            xy=(x, y),
+            xytext=(0, 8),
+            textcoords="offset points",
+            ha="center",
+            fontsize=9,
+        )
+
+    ax.set_xlabel("Horizon (days)")
+    ax.set_ylabel("Mean IC")
+    ax.set_title(title)
+    ax.set_xticks(horizons)
+    plt.tight_layout()
+
+    if save_path is not None:
+        plt.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        plt.show()
+
+
+# ============================================================
+# 8. 测试
 # ============================================================
 if __name__ == "__main__":
     # 通过data.py阅读数据

@@ -1,11 +1,16 @@
 """
-Alpha Generator — LSTM 策略网络 + PPO 训练
+Alpha Generator — Transformer 策略网络 + PPO 训练
 
 整体结构:
-  - 2层 LSTM (hidden=128, dropout=0.1) 做序列编码
+  - Token embedding + 可学习位置编码
+  - 2层 Pre-LN Causal TransformerEncoder (embed=64, heads=4, ffn=256)
   - Policy head (MLP 2×64) 输出 token logits
-  - Value head (MLP 2×64) 输出标量 value
+  - Value head  (MLP 2×64) 输出标量 value
   - PPO (clip ε=0.2, γ=1) 训练
+
+推理接口与原 LSTM 版本兼容：
+  - init_hidden 返回空上下文张量代替 (h, c)
+  - forward 第二参数由隐状态变为累积 token 序列
 """
 
 import torch
@@ -20,82 +25,111 @@ from tokens import VOCAB_SIZE
 
 
 # ============================================================
-# 1. 网络结构 (Appendix D)
+# 1. 网络结构
 # ============================================================
 class AlphaGenNet(nn.Module):
     def __init__(
         self,
         vocab_size: int = VOCAB_SIZE,
-        embed_dim: int = 32,
-        hidden_dim: int = 128,
+        embed_dim: int = 64,
+        num_heads: int = 4,
         num_layers: int = 2,
+        ffn_dim: int = 256,
         dropout: float = 0.1,
         head_dim: int = 64,
+        max_seq_len: int = 60,
     ):
         super().__init__()
-        self.hidden_dim = hidden_dim
-        self.num_layers = num_layers
+        self.embed_dim = embed_dim
 
         self.embedding = nn.Embedding(vocab_size, embed_dim)
-        self.lstm = nn.LSTM(
-            embed_dim,
-            hidden_dim,
-            num_layers=num_layers,
-            dropout=dropout if num_layers > 1 else 0.0,
+        self.pos_embedding = nn.Embedding(max_seq_len, embed_dim)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=num_heads,
+            dim_feedforward=ffn_dim,
+            dropout=dropout,
             batch_first=True,
+            norm_first=True,  # Pre-LN，训练更稳定
         )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
         self.policy_head = nn.Sequential(
-            nn.Linear(hidden_dim, head_dim),
+            nn.Linear(embed_dim, head_dim),
             nn.ReLU(),
             nn.Linear(head_dim, head_dim),
             nn.ReLU(),
             nn.Linear(head_dim, vocab_size),
         )
         self.value_head = nn.Sequential(
-            nn.Linear(hidden_dim, head_dim),
+            nn.Linear(embed_dim, head_dim),
             nn.ReLU(),
             nn.Linear(head_dim, head_dim),
             nn.ReLU(),
             nn.Linear(head_dim, 1),
         )
 
-    def forward(self, token_idx, hidden=None):
-        """
-        单步前向：
-          token_idx: (batch,) 当前 token 索引
-          hidden: (h, c) LSTM 隐状态
-        返回: logits (batch, vocab_size), value (batch,), new_hidden
-        """
-        x = self.embedding(token_idx).unsqueeze(1)  # (batch, 1, embed)
-        out, hidden = self.lstm(x, hidden)  # out: (batch, 1, hidden)
-        h = out.squeeze(1)  # (batch, hidden)
-        logits = self.policy_head(h)
-        value = self.value_head(h).squeeze(-1)
-        return logits, value, hidden
-
-    def forward_sequence(self, token_ids, lengths):
-        """
-        批量前向（PPO 更新时用）：
-          token_ids: (batch, max_len) 输入序列（已 padding）
-          lengths: (batch,) 每条序列实际长度
-        返回: all_logits (batch, max_len, vocab_size), all_values (batch, max_len)
-        """
-        x = self.embedding(token_ids)  # (batch, max_len, embed)
-        packed = nn.utils.rnn.pack_padded_sequence(
-            x, lengths.cpu(), batch_first=True, enforce_sorted=False
+    def _encode(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """token_ids: (batch, t) → (batch, t, embed_dim)，应用 causal mask"""
+        t = token_ids.shape[1]
+        positions = torch.arange(t, device=token_ids.device)
+        x = self.embedding(token_ids) + self.pos_embedding(positions)
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(
+            t, device=token_ids.device
         )
-        out, _ = self.lstm(packed)
-        unpacked, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True)
-        logits = self.policy_head(unpacked)
-        values = self.value_head(unpacked).squeeze(-1)
-        return logits, values
+        return self.transformer(x, mask=causal_mask)
 
-    def init_hidden(self, batch_size=1, device=None):
+    def forward(self, token_idx: torch.Tensor, context: torch.Tensor):
+        """
+        单步推理（自回归生成用）。
+
+        参数:
+            token_idx: (batch,) 当前新 token
+            context:   (batch, t) 之前已生成的所有 token，初始为空 tensor (batch, 0)
+        返回:
+            logits:      (batch, vocab_size)
+            value:       (batch,)
+            new_context: (batch, t+1)  传给下一步作为 context
+        """
+        new_context = torch.cat([context, token_idx.unsqueeze(1)], dim=1)
+        out = self._encode(new_context)
+        h = out[:, -1, :]  # 取最后位置表示
+        return self.policy_head(h), self.value_head(h).squeeze(-1), new_context
+
+    def forward_sequence(self, token_ids: torch.Tensor, lengths: torch.Tensor):
+        """
+        批量前向（PPO 更新时用）。
+
+        参数:
+            token_ids: (batch, max_len) padding 后的序列
+            lengths:   (batch,) 每条序列实际长度
+        返回:
+            all_logits: (batch, max_len, vocab_size)
+            all_values: (batch, max_len)
+        """
+        batch, max_len = token_ids.shape
+        positions = torch.arange(max_len, device=token_ids.device)
+        x = self.embedding(token_ids) + self.pos_embedding(positions)
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(
+            max_len, device=token_ids.device
+        )
+        # padding mask：超出实际长度的位置设为 True（被忽略）
+        pad_mask = (
+            torch.arange(max_len, device=token_ids.device).unsqueeze(0)
+            >= lengths.to(token_ids.device).unsqueeze(1)
+        )
+        out = self.transformer(x, mask=causal_mask, src_key_padding_mask=pad_mask)
+        return self.policy_head(out), self.value_head(out).squeeze(-1)
+
+    def init_hidden(self, batch_size: int = 1, device=None):
+        """
+        返回空上下文张量，兼容原 LSTM 接口。
+        Transformer 无隐状态，用累积的 token 序列替代 (h, c)。
+        """
         if device is None:
             device = next(self.parameters()).device
-        h = torch.zeros(self.num_layers, batch_size, self.hidden_dim, device=device)
-        c = torch.zeros(self.num_layers, batch_size, self.hidden_dim, device=device)
-        return (h, c)
+        return torch.empty(batch_size, 0, dtype=torch.long, device=device)
 
 
 # ============================================================
@@ -181,7 +215,7 @@ class PPOAgent:
         if n_total == 0:
             return {}
 
-        # 为批量 LSTM 做 padding
+        # 为批量前向做 padding
         max_seq = max(len(s) for s in all_input_ids)
         padded = torch.zeros(n_total, max_seq, dtype=torch.long, device=self.device)
         lengths = torch.zeros(n_total, dtype=torch.long)

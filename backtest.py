@@ -35,10 +35,12 @@ class Backtester:
         n_hold: int = 20,
         n_swap: int = 3,
         commission: float = 0.001,
+        pct_chg: np.ndarray = None,
     ):
         self.n_hold = n_hold
         self.n_swap = n_swap
         self.commission = commission
+        self.pct_chg = pct_chg
 
     def run(
         self,
@@ -46,6 +48,7 @@ class Backtester:
         open_prices: np.ndarray,
         trade_dates: list,
         stock_codes: list,
+        pct_chg: np.ndarray = None,
     ) -> dict:
         """
         时序：第 t 天收盘算出 alpha → 第 t+1 天开盘交易 → 持仓收益 = open[t+2]/open[t+1]-1
@@ -55,8 +58,9 @@ class Backtester:
             open_prices:  (n_days, n_stocks) 开盘价（用于计算交易价格和收益）
             trade_dates:  交易日列表
             stock_codes:  股票代码列表
+            pct_chg:      (n_days, n_stocks) 涨跌幅矩阵，用于涨跌停过滤；为 None 时跳过检查
 
-        返回: 回测结果 dict
+        返回: 回测结果 dict，新增 limit_hit_count 和 avg_daily_limit_rate
         """
         n_days, n_stocks = alpha_values.shape
         assert open_prices.shape == (n_days, n_stocks)
@@ -64,6 +68,8 @@ class Backtester:
         portfolio_values = [1.0]
         holdings = set()  # 持仓股票索引集合
         daily_pnl = []
+        limit_hit_count = 0
+        effective_pct_chg = pct_chg if pct_chg is not None else self.pct_chg
 
         # t 是信号日（收盘后得到 alpha[t]）
         # 交易在 t+1 开盘执行，收益 = open[t+2]/open[t+1] - 1
@@ -84,34 +90,51 @@ class Backtester:
             trade_cost = 0.0
 
             if len(holdings) == 0:
-                # 首次建仓：选 top n_hold，在 t+1 开盘买入
-                top_idx = np.argsort(scores)[-self.n_hold :]
-                holdings = set(top_idx.tolist())
+                # 首次建仓：选 top n_hold，跳过涨停股（买不进）
+                top_candidates = np.argsort(scores)[::-1]
+                holdings = set()
+                for idx in top_candidates:
+                    if len(holdings) >= self.n_hold:
+                        break
+                    idx = int(idx)
+                    if effective_pct_chg is not None and effective_pct_chg[t + 1, idx] >= 9.9:
+                        limit_hit_count += 1
+                        continue
+                    holdings.add(idx)
                 n_buys = len(holdings)
-                trade_cost = n_buys * self.commission / max(n_buys, 1)
+                trade_cost = n_buys * self.commission * 1.5 / max(n_buys, 1)
             else:
-                # 调仓：卖出持仓中得分最低的 k 只
+                # 调仓：卖出持仓中得分最低的 k 只，跌停则保留
                 hold_scores = [(idx, scores[idx]) for idx in holdings]
                 hold_scores.sort(key=lambda x: x[1])
-                to_sell = [idx for idx, _ in hold_scores[: self.n_swap]]
+                to_sell_candidates = [idx for idx, _ in hold_scores[: self.n_swap]]
 
-                # 买入全市场得分最高的 k 只（排除已持仓）
+                actual_sells = []
+                for idx in to_sell_candidates:
+                    if effective_pct_chg is not None and effective_pct_chg[t + 1, idx] <= -9.9:
+                        limit_hit_count += 1
+                    else:
+                        holdings.discard(idx)
+                        actual_sells.append(idx)
+
+                # 买入全市场得分最高的 k 只（排除已持仓，跳过涨停股）
                 ranking = np.argsort(scores)[::-1]
-                to_buy = []
+                actual_buys = []
                 for idx in ranking:
-                    if idx not in holdings and len(to_buy) < self.n_swap:
-                        to_buy.append(idx)
-                    if len(to_buy) >= self.n_swap:
+                    if len(actual_buys) >= self.n_swap:
                         break
-
-                # 执行调仓
-                for idx in to_sell:
-                    holdings.discard(idx)
-                for idx in to_buy:
+                    idx = int(idx)
+                    if idx in holdings:
+                        continue
+                    if effective_pct_chg is not None and effective_pct_chg[t + 1, idx] >= 9.9:
+                        limit_hit_count += 1
+                        continue
+                    actual_buys.append(idx)
                     holdings.add(idx)
 
-                n_trades = len(to_sell) + len(to_buy)
-                trade_cost = n_trades * self.commission / max(len(holdings), 1)
+                n_sells = len(actual_sells)
+                n_buys = len(actual_buys)
+                trade_cost = (n_sells * self.commission + n_buys * self.commission * 1.5) / max(len(holdings), 1)
 
             # 持仓收益：open[t+2] / open[t+1] - 1
             hold_list = list(holdings)
@@ -147,12 +170,15 @@ class Backtester:
         drawdown = (cum_max - pv) / np.where(cum_max > 0, cum_max, 1)
         max_drawdown = drawdown.max() if len(drawdown) > 0 else 0
 
+        n_result_days = len(pnl)
         return {
             "total_return": total_return,
             "annual_return": annual_return,
             "sharpe_ratio": sharpe,
             "max_drawdown": max_drawdown,
-            "n_days": len(pnl),
+            "n_days": n_result_days,
+            "limit_hit_count": limit_hit_count,
+            "avg_daily_limit_rate": limit_hit_count / max(n_result_days, 1),
             "daily_returns": pnl.tolist(),
             "portfolio_values": pv.tolist(),
             "trade_dates": trade_dates[
